@@ -1,4 +1,5 @@
 import { StyleCache } from '../dom/style-cache';
+import { OWN_NODE_SELECTOR } from '../inline-format/inline-format';
 
 /**
  * 图表与可视化区域：这些文本通常参与画布/坐标计算，插译文或替换文字都会错位。
@@ -45,6 +46,24 @@ function hidesOverflow(style: CSSStyleDeclaration): boolean {
 }
 
 /**
+ * 插件自己插入的译文块在容器里占掉的高度。
+ *
+ * 译文块是我们刚写进去的内容：如果把它算进滚动尺寸，凡是「固定高度 + overflow: hidden」
+ * 的容器，一插入译文就变成「裁掉了内容」，下一轮扫描就会把这段原文判成不该翻译的元素，
+ * 于是译文被拆掉、单元重建、再请求一次，页面反复闪烁。只有页面自己的内容溢出来才算裁剪。
+ */
+function ownContentHeight(element: Element): number {
+  if (element.querySelector(OWN_NODE_SELECTOR) === null) return 0;
+
+  let total = 0;
+  for (const node of Array.from(element.querySelectorAll(OWN_NODE_SELECTOR))) {
+    const rect = (node as HTMLElement).getBoundingClientRect();
+    if (Number.isFinite(rect.height)) total += rect.height;
+  }
+  return total;
+}
+
+/**
  * 元素是否真的把内容裁掉了。
  *
  * 只看计算样式的高度判断不出来：块级元素算出来的 height 一律是像素值，
@@ -56,7 +75,8 @@ function clipsContent(element: Element): boolean {
   const doc = element.ownerDocument;
   if (!doc || element === doc.documentElement || element === doc.body) return false;
 
-  const scrollHeight = (element as HTMLElement).scrollHeight;
+  // 扣掉插件译文块的贡献：我们自己撑出来的溢出不是「页面裁掉了内容」。
+  const scrollHeight = (element as HTMLElement).scrollHeight - ownContentHeight(element);
   const scrollWidth = (element as HTMLElement).scrollWidth;
   if (typeof scrollHeight !== 'number' || typeof scrollWidth !== 'number') return false;
   return scrollHeight > element.clientHeight + 1 || scrollWidth > element.clientWidth + 1;

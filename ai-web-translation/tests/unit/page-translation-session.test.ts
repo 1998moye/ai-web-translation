@@ -866,3 +866,86 @@ describe('PageTranslationSession 配置快照', () => {
     expect(engine.requests.every((request) => request.profileId === 'fake-default')).toBe(true);
   });
 });
+
+describe('PageTranslationSession 不重复翻译同一段', () => {
+  it('flex 容器里的标签 div 不会因为自己插入的译文块反复重译', async () => {
+    // flex 列里的正文块会被插进元素内部，宿主元素因此在下一轮扫描里多出一个块级子元素。
+    setPage(
+      '<main><div style="display: flex; flex-direction: column">' +
+        '<div id="label">The prompt chaining workflow</div>' +
+        '</div></main>',
+    );
+    const engine = new FakeTranslationEngine();
+    const session = createSession(engine, { observeMutations: true });
+
+    await session.start();
+    await waitFor(() => session.getState().status === 'completed');
+
+    const label = document.getElementById('label');
+    if (!label) throw new Error('缺少标签');
+    expect(label.querySelectorAll('[data-aiwt="body-translation"]')).toHaveLength(1);
+
+    // 站点上持续发生的无关变动（定时器、无关小部件）会触发整页重扫。
+    for (let round = 0; round < 3; round += 1) {
+      const tick = document.createElement('span');
+      tick.textContent = `tick ${round}`;
+      document.body.append(tick);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+
+    expect(engine.requests).toHaveLength(1);
+    expect(bodyTranslations()).toEqual(['【模拟译文】The prompt chaining workflow']);
+    expect(session.getState()).toMatchObject({ status: 'completed', progress: { succeeded: 1, translating: 0 } });
+  });
+
+  it('站点用相同原文重建元素时复用已有译文，不再请求一次', async () => {
+    setPage('<main><p id="target">Some English paragraph text here.</p></main>');
+    const engine = new FakeTranslationEngine();
+    const session = createSession(engine, { observeMutations: true });
+
+    await session.start();
+    await waitFor(() => session.getState().status === 'completed');
+
+    // 框架重渲染：换成原文完全相同的新元素。
+    const paragraph = document.getElementById('target');
+    if (!paragraph) throw new Error('缺少段落');
+    paragraph.replaceWith(paragraph.cloneNode(true));
+
+    await waitFor(() => document.querySelectorAll('[data-aiwt="body-translation"]').length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    expect(engine.requests).toHaveLength(1);
+    expect(bodyTranslations()).toEqual(['【模拟译文】Some English paragraph text here.']);
+  });
+
+  it('元素结构变了但原文没变时保留已经正确的译文', async () => {
+    setPage('<main><div id="note">The prompt chaining workflow</div></main>');
+    const engine = new FakeTranslationEngine();
+    const session = createSession(engine, { observeMutations: true });
+
+    await session.start();
+    await waitFor(() => session.getState().status === 'completed');
+
+    // 站点在元素里塞了一个空的块级容器：扫描据此不再把它当正文。
+    document.getElementById('note')?.append(document.createElement('div'));
+    document.body.append(document.createElement('span'));
+    await new Promise((resolve) => setTimeout(resolve, 80));
+
+    expect(engine.requests).toHaveLength(1);
+    expect(bodyTranslations()).toEqual(['【模拟译文】The prompt chaining workflow']);
+  });
+
+  it('原文被站点隐藏时移除译文，不在页面上留下孤立的中文', async () => {
+    setPage('<main><p id="target">Paragraph that the site hides later.</p></main>');
+    const engine = new FakeTranslationEngine();
+    const session = createSession(engine, { observeMutations: true });
+
+    await session.start();
+    await waitFor(() => session.getState().status === 'completed');
+
+    document.getElementById('target')?.setAttribute('style', 'display: none');
+    document.body.append(document.createElement('span'));
+
+    await waitFor(() => document.querySelector('[data-aiwt="body-translation"]') === null);
+  });
+});

@@ -326,3 +326,54 @@ describe('scanTranslatableTargets', () => {
     expect(scanTranslatableTargets(document).filter((target) => target.kind === 'interface')).toHaveLength(1);
   });
 });
+
+describe('插件自己写入的译文不影响下一次扫描的判定', () => {
+  it('插在元素内部的译文块不会让宿主 div 失去正文资格', () => {
+    // flex 容器里的正文块会插进元素内部（否则中文会被挤成逐字竖排）。
+    const targets = scan(
+      '<div id="label">The prompt chaining workflow' +
+        '<div data-aiwt="body-translation">提示链工作流</div></div>',
+    );
+
+    expect(targets.filter((target) => target.kind === 'body').map((target) => target.element.id)).toEqual(['label']);
+  });
+
+  it('译文字块里的链接不会让宿主 div 变成「只有控件的一行」', () => {
+    const targets = scan(
+      '<div id="label">The prompt chaining workflow' +
+        '<div data-aiwt="body-translation"><a data-aiwt="inline" href="#anchor">提示链工作流</a></div></div>',
+    );
+
+    expect(targets.filter((target) => target.kind === 'body').map((target) => target.element.id)).toEqual(['label']);
+  });
+
+  it('译文字块里的数字不会让宿主 div 被当成排行榜数据行', () => {
+    const targets = scan(
+      '<div id="label">The prompt chaining workflow' +
+        '<div data-aiwt="body-translation">提示链工作流 2024 3 12 45</div></div>',
+    );
+
+    expect(targets.filter((target) => target.kind === 'body').map((target) => target.element.id)).toEqual(['label']);
+  });
+
+  it('容器因为插件译文块才溢出时不算裁掉了内容', () => {
+    setPage('<div id="card" style="overflow: hidden"><p>Card paragraph inside a rounded box.</p></div>');
+    const card = document.getElementById('card');
+    if (!card) throw new Error('缺少卡片');
+
+    // jsdom 没有布局：模拟「容器自身 26px，多出来的 40px 全部来自插件插入的译文块」。
+    const block = document.createElement('div');
+    block.setAttribute('data-aiwt', 'body-translation');
+    block.textContent = '卡片里的段落译文';
+    block.getBoundingClientRect = () =>
+      ({ height: 40, width: 100, top: 0, left: 0, right: 100, bottom: 40, x: 0, y: 0 }) as DOMRect;
+    card.append(block);
+    Object.defineProperty(card, 'scrollHeight', { configurable: true, value: 66 });
+    Object.defineProperty(card, 'clientHeight', { configurable: true, value: 26 });
+
+    const targets = scanTranslatableTargets(document);
+    expect(targets.filter((target) => target.kind === 'body').map((target) => target.text)).toEqual([
+      'Card paragraph inside a rounded box.',
+    ]);
+  });
+});

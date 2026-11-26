@@ -85,9 +85,45 @@ function isInsideSkippedContainer(element: Element): boolean {
 
 function hasBlockishChild(element: Element, visibility: StyleCache): boolean {
   for (const child of Array.from(element.children)) {
+    // 插件自己插入的译文块不是页面结构。把它算进来，宿主元素在下一轮扫描里就会突然
+    // 变成「有块级子元素的容器」，译文被拆掉、单元被重建、再请求一次，页面一直闪。
+    if (isOwnNode(child)) continue;
     if (BLOCKISH_TAGS.has(child.tagName.toUpperCase()) && !isHiddenElement(child, visibility)) return true;
     if (INLINE_WRAPPER_TAGS.has(child.tagName.toUpperCase())) continue;
     if (hasBlockishChild(child, visibility)) return true;
+  }
+  return false;
+}
+
+/**
+ * 元素自身的文字，忽略插件自己插入的译文块。
+ *
+ * `textContent` 会把我们写进去的中文也算进来：宿主元素下多出一块译文之后，
+ * 「div 至少要有多长才算正文」「是不是一排数字」这些判定会跟着变，
+ * 同一段原文因此时而合格时而不合格，译文就在页面上反复出现又消失。
+ */
+function textIgnoringOwnNodes(element: Element): string {
+  if (element.querySelector(OWN_NODE_SELECTOR) === null) return normalizeText(element.textContent ?? '');
+
+  let text = '';
+  const walk = (node: Node): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      text += node.nodeValue ?? '';
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const child = node as Element;
+    if (isOwnNode(child)) return;
+    for (const grandChild of Array.from(child.childNodes)) walk(grandChild);
+  };
+  for (const child of Array.from(element.childNodes)) walk(child);
+  return normalizeText(text);
+}
+
+/** 元素内部是否有页面自己的链接或按钮（插件译文里的链接不算）。 */
+function hasPageOwnedControl(element: HTMLElement): boolean {
+  for (const control of Array.from(element.querySelectorAll<HTMLElement>(INTERFACE_SELECTOR))) {
+    if (!isOwnNode(control)) return true;
   }
   return false;
 }
@@ -162,8 +198,7 @@ function isInlineControlRow(element: HTMLElement): boolean {
     if (node.nodeType === Node.TEXT_NODE) directText += node.nodeValue ?? '';
   }
   if (normalizeText(directText).length >= 30) return false;
-  if (element.querySelector(INTERFACE_SELECTOR) === null) return false;
-  return true;
+  return hasPageOwnedControl(element);
 }
 
 /**
@@ -212,7 +247,7 @@ function collectBodyCandidates(
     if (requireInlineOnly) {
       // 先看结构：整页布局包装 div 会在第一层就命中块级子元素，不必读取整棵子树的文本。
       if (hasBlockishChild(element, visibility)) return;
-      const text = normalizeText(element.textContent ?? '');
+      const text = textIgnoringOwnNodes(element);
       if (text.length < DIV_MIN_TEXT_LENGTH) return;
       if (looksLikeDataRow(element, text)) return;
       if (isInlineControlRow(element)) return;
@@ -225,7 +260,7 @@ function collectBodyCandidates(
       // 它不是导航控件，应保留英文并在下方显示译文。
       const isContentHeading =
         /^H[1-6]$/.test(element.tagName.toUpperCase()) &&
-        normalizeText(element.textContent ?? '').length >= 16 &&
+        textIgnoringOwnNodes(element).length >= 16 &&
         element.closest('header, [role="banner"]') === null;
       if (!isContentHeading) return;
     }

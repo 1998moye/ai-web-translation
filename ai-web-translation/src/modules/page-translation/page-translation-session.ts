@@ -1,7 +1,15 @@
 import { createRequestId, createSessionId, createUnitId } from '@/shared/ids';
 import type { ProfileId, RequestId, SessionId, TranslationUnitId } from '@/shared/ids';
 import { scanTranslatableTargets, type TranslatableTarget } from '../content-scan/scan-translatable-targets';
-import { OWN_NODE_ATTRIBUTE, type InlineFormat } from '../inline-format/inline-format';
+import { isBodyTargetLayoutSafe } from '../content-scan/layout-safety';
+import { StyleCache } from '../dom/style-cache';
+import {
+  OWN_NODE_ATTRIBUTE,
+  buildInlinePayload,
+  expandOpaqueMarkers,
+  isHiddenElement,
+  type InlineFormat,
+} from '../inline-format/inline-format';
 import { classifyText } from '../language/language';
 import type { TranslationProfileCatalog } from '../translation-contract/profile-catalog';
 import { sanitizeError } from '../translation-contract/sanitized-error';
@@ -23,7 +31,7 @@ import {
 } from './page-session-state';
 import { buildTranslationContext } from './translation-context';
 import { formatPlainText } from '../inline-format/inline-format';
-import { normalizeText } from '@/shared/text';
+import { fingerprintText, normalizeText } from '@/shared/text';
 import {
   renderBodyTranslation,
   renderFailureMarker,
@@ -67,6 +75,11 @@ interface UnitRecord {
 interface PendingRender {
   record: UnitRecord;
   translatedText: string;
+  unchanged: boolean;
+}
+
+interface FinishedTranslation {
+  text: string;
   unchanged: boolean;
 }
 
@@ -137,6 +150,11 @@ export class PageTranslationSession {
     this.scheduleReconcile();
   };
   private pendingRenders = new Map<TranslationUnitId, PendingRender>();
+  /**
+   * 本会话已经译完的原文：站点重建元素、单元被重新建立时直接重渲染，
+   * 不再为同一段原文排一次请求。
+   */
+  private readonly finishedTranslations = new Map<string, FinishedTranslation>();
   private renderTimer: ReturnType<typeof setTimeout> | null = null;
   /** 本次扫描时不可见、需要等可见性变化后重查的候选元素。 */
   private readonly revealCandidates = new Set<HTMLElement>();
@@ -350,7 +368,8 @@ export class PageTranslationSession {
       }
 
       const record = this.createRecord(target);
-      if (record) fresh.push(record);
+      // 命中已译原文时单元已经就地渲染完成，不需要再提交请求。
+      if (record && record.phase === 'pending') fresh.push(record);
     }
 
     for (const [element, record] of [...this.elementRecords]) {
@@ -367,6 +386,7 @@ export class PageTranslationSession {
           if (record.kind === 'interface' && record.phase === 'translated' && this.renderingIntact(record)) {
             continue;
           }
+          if (this.keepsRendering(record)) continue;
           this.invalidate(record);
         }
         continue;
@@ -375,6 +395,9 @@ export class PageTranslationSession {
       // 整页重扫：界面文本被替换成译文后不再是扫描目标（译文里可能没有英文单词）；
       // 只要译文仍在，就继续保持，否则每次重扫都会还原再翻译，页面一直闪。
       if (record.kind === 'interface' && record.phase === 'translated' && this.renderingIntact(record)) continue;
+      // 正文同理：扫描不再把元素当目标的原因会随我们自己插入的译文块变化，
+      // 只要原文没变、译文还在页面上、原文仍然可见，就继续用它。
+      if (this.keepsRendering(record)) continue;
       this.invalidate(record);
     }
 
@@ -477,7 +500,25 @@ export class PageTranslationSession {
 
     this.registry.set(record.id, record);
     this.elementRecords.set(target.element, record);
+
+    // 站点重建了同一段内容（框架重渲染、列表刷新）：直接用本会话已有的译文重渲染，
+    // 既不再排一次请求，也不让这一段在「英文—译文」之间反复跳。
+    const finished = this.finishedTranslations.get(target.fingerprint);
+    if (finished) this.applyFinishedTranslation(record, finished);
     return record;
+  }
+
+  /** 用已有译文就地重渲染一个新单元；渲染失败时退回正常请求流程。 */
+  private applyFinishedTranslation(record: UnitRecord, finished: FinishedTranslation): void {
+    const rendered = finished.unchanged
+      ? renderUnchanged(record.element)
+      : this.renderRecord(record, finished.text);
+    if (!rendered) return;
+
+    record.translatedText = finished.text;
+    record.unchanged = finished.unchanged;
+    record.phase = 'translated';
+    record.rendered = rendered;
   }
 
   private invalidate(record: UnitRecord): void {
@@ -493,6 +534,31 @@ export class PageTranslationSession {
   private renderingIntact(record: UnitRecord): boolean {
     if (!record.element.isConnected) return false;
     return record.rendered?.isIntact() ?? false;
+  }
+
+  /**
+   * 这个正文单元的译文是否仍然正确、可以留在页面上。
+   *
+   * 扫描不再把元素当作目标的原因很多（可见性、排版判定、结构启发式），其中一部分会
+   * 随插件自己写进去的译文块变化。原文没变、译文仍在、原文仍然可见时把译文拆掉再
+   * 请求一次，只会让同一段在页面上反复出现又消失；只有原文变了、译文被移走或元素
+   * 本身消失时才需要重建单元。
+   */
+  private keepsRendering(record: UnitRecord): boolean {
+    if (record.kind !== 'body' || record.phase !== 'translated') return false;
+    if (!record.element.isConnected || !this.renderingIntact(record)) return false;
+
+    const cache = new StyleCache(this.doc);
+    try {
+      if (isHiddenElement(record.element, cache)) return false;
+      if (!isBodyTargetLayoutSafe(record.element, cache)) return false;
+
+      const payload = buildInlinePayload(record.element, cache);
+      if (!payload) return false;
+      return fingerprintText(expandOpaqueMarkers(payload.text, payload.formats)) === record.fingerprint;
+    } catch {
+      return false;
+    }
   }
 
   /** 原文未变但译文被站点移除：直接用已有译文重渲染，不重新请求。 */
@@ -663,6 +729,10 @@ export class PageTranslationSession {
       item.record.unchanged = item.unchanged;
       item.record.phase = 'translated';
       item.record.rendered = rendered;
+      this.finishedTranslations.set(item.record.fingerprint, {
+        text: item.translatedText,
+        unchanged: item.unchanged,
+      });
     }
 
     this.emit();
